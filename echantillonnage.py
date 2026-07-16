@@ -62,6 +62,7 @@ class EchantillonnageResponse(BaseModel):
     sampleTable: SampleResult
     message: str
     statistics: Optional[Dict[str, Any]] = None
+    accordionPayload: Optional[str] = None  # Préfixe magique __ECHANTILLONNAGE_AUDIT__<JSON>
 
 class SampleSizeRequest(BaseModel):
     """Requête pour calculer la taille d'échantillon"""
@@ -339,17 +340,48 @@ async def perform_sampling(request: EchantillonnageRequest):
         elif method == "systematic":
             sample_df = systematic_sample(df, request.interval, sample_size)
         elif method == "monetary" or method == "mus":
+            # Auto-correction si la colonne n'existe pas
+            if request.monetaryColumn and request.monetaryColumn not in df.columns:
+                matches = [c for c in df.columns if request.monetaryColumn.lower() in c.lower()]
+                if matches:
+                    request.monetaryColumn = matches[0]
+                else:
+                    request.monetaryColumn = None
+                    
             if not request.monetaryColumn:
                 # Chercher une colonne monétaire automatiquement
-                monetary_cols = [c for c in df.columns if any(kw in c.lower() for kw in ['montant', 'solde', 'valeur', 'amount', 'total'])]
+                monetary_cols = [c for c in df.columns if any(kw in c.lower() for kw in ['montant', 'solde', 'valeur', 'amount', 'total', 'ht', 'ttc'])]
                 if monetary_cols:
                     request.monetaryColumn = monetary_cols[0]
                 else:
-                    raise HTTPException(status_code=400, detail="Colonne monétaire non spécifiée pour MUS")
+                    raise HTTPException(status_code=400, detail="Colonne monétaire introuvable")
             sample_df = monetary_unit_sample(df, request.monetaryColumn, sample_size, request.populationValue)
+            
         elif method == "stratified":
+            # Si le front-end a envoyé 'Montant' par erreur pour la stratification, on ignore
+            if request.stratifyColumn and any(kw in request.stratifyColumn.lower() for kw in ['montant', 'solde', 'valeur', 'amount']):
+                request.stratifyColumn = None
+                
+            # Auto-correction si la colonne n'existe pas
+            if request.stratifyColumn and request.stratifyColumn not in df.columns:
+                matches = [c for c in df.columns if request.stratifyColumn.lower() in c.lower()]
+                if matches:
+                    request.stratifyColumn = matches[0]
+                else:
+                    request.stratifyColumn = None
+                    
             if not request.stratifyColumn:
-                raise HTTPException(status_code=400, detail="Colonne de stratification non spécifiée")
+                # Chercher une colonne de stratification automatiquement (par mots-clés)
+                cat_cols = [c for c in df.columns if any(kw in c.lower() for kw in ['categorie', 'catégorie', 'region', 'région', 'type', 'statut', 'departement', 'secteur'])]
+                if cat_cols:
+                    request.stratifyColumn = cat_cols[0]
+                else:
+                    # Fallback sur une colonne texte avec peu de valeurs uniques
+                    cat_cols = [c for c in df.columns if df[c].dtype == 'object' and 2 <= df[c].nunique() <= 20]
+                    if cat_cols:
+                        request.stratifyColumn = cat_cols[0]
+                    else:
+                        raise HTTPException(status_code=400, detail="Colonne de stratification introuvable (attendu : Catégorie, Région, etc.)")
             sample_df = stratified_sample(df, request.stratifyColumn, sample_size)
         elif method == "fixed":
             if not request.fixedRecords:
@@ -384,12 +416,43 @@ async def perform_sampling(request: EchantillonnageRequest):
             statistics=statistics
         )
         
+        METHOD_LABELS = {
+            "random": "Aléatoire simple",
+            "systematic": "Systématique",
+            "monetary": "Monétaire (MUS)",
+            "mus": "Monétaire (MUS)",
+            "stratified": "Stratifié",
+            "fixed": "Enregistrements fixes",
+            "with_replacement": "Avec remise",
+        }
+        accordion_data = {
+            "type": "sampling",
+            "methodLabel": METHOD_LABELS.get(method, method),
+            "methodKey": method,
+            "statistics": statistics,
+            "description": {
+                "Méthode": METHOD_LABELS.get(method, method),
+                "Taille demandée": f"{request.sampleSize} enregistrements" if request.sampleSize else "Auto",
+                "Population": f"{len(df)} enregistrements",
+                "Niveau de confiance": f"{request.confidenceLevel*100:.0f}%",
+            },
+            "sourceTable": {
+                "headers": target_table.headers,
+                "rows": target_table.rows
+            },
+            "resultTable": {
+                "headers": list(sample_df.columns),
+                "rows": sample_rows
+            }
+        }
+
         response = EchantillonnageResponse(
             success=True,
             originalTable=original_result,
             sampleTable=sample_result,
             message=f"✅ Échantillonnage {method}: {len(sample_df)} enregistrements sélectionnés sur {len(df)}",
-            statistics=statistics
+            statistics=statistics,
+            accordionPayload="__ECHANTILLONNAGE_AUDIT__" + json.dumps(accordion_data, ensure_ascii=False)
         )
         
         logger.info("═══════════════════════════════════════════════════════════")
@@ -543,6 +606,7 @@ class AnalyseResponse(BaseModel):
     result: AnalyseResult
     message: str
     statistics: Optional[Dict[str, Any]] = None
+    accordionPayload: Optional[str] = None  # Préfixe magique __ECHANTILLONNAGE_AUDIT__<JSON>
 
 # --- Fonctions d'analyse ---
 
